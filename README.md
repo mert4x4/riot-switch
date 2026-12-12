@@ -58,4 +58,8 @@ All account-changing logic lives in `Resources/riot-switch`. The app calls that 
 - League's local API is unofficial and may change with any update.
 - Runes and item sets are not copied.
 
+## License
+
+[MIT](LICENSE). The profile icons shown in the screenshots belong to Riot Games and are not covered by it.
+
 Riot Switch is not affiliated with or endorsed by Riot Games.
