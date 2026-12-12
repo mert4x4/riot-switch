@@ -32,10 +32,18 @@ settings from one account to another. Built with SwiftUI and Liquid Glass.
 ## Requirements
 
 - macOS 26 or later
-- Xcode 26 or later to build
-- Python 3 (included with Xcode's command line tools)
+- Python 3 for copying settings (included with Xcode's command line tools: `xcode-select --install`)
+- Xcode 26 or later, only to build it yourself
 
 ## Install
+
+Download the zip from the [latest release](https://github.com/mert4x4/riot-switch/releases/latest),
+unzip it and move **Riot Switch** to Applications.
+
+The app isn't notarized by Apple, so macOS blocks it the first time. Try to open it once, then go to
+**System Settings → Privacy & Security** and choose **Open Anyway**.
+
+### Build from source
 
 ```bash
 ./build.sh --install
