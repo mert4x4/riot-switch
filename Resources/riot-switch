@@ -1,0 +1,274 @@
+#!/bin/zsh
+# riot-switch — swap between saved Riot Client logins on macOS.
+#
+# How it works: the Riot Client keeps its "Stay signed in" session in
+#   ~/Library/Application Support/Riot Games/Riot Client/Data/RiotGamesPrivateSettings.yaml
+# Each profile is a saved copy of that file. Switching quits the Riot/League
+# clients, saves the current session back to its profile (tokens rotate, so this
+# keeps saved copies fresh), drops in the target profile's file and relaunches.
+#
+# Usage:
+#   riot-switch save <name>   save the currently signed-in account as <name>
+#   riot-switch <name>        switch to <name> and launch League
+#   riot-switch new           quit and clear the session to sign in to another account
+#   riot-switch list          list profiles (* = active)
+#   riot-switch delete <name> remove a saved profile
+#   riot-switch               interactive menu
+#
+# In-game settings (League open and signed in, not in a match):
+#   riot-switch settings-save <name>   store the settings of active profile <name>
+#   riot-switch settings-apply <name>  copy <name>'s stored settings to this account
+#   riot-switch settings-restore       undo: put back this account's first backup
+
+set -euo pipefail
+
+DATA_DIR="$HOME/Library/Application Support/Riot Games/Riot Client/Data"
+SESSION="$DATA_DIR/RiotGamesPrivateSettings.yaml"
+STORE="$HOME/.riot-profiles"
+ACTIVE="$STORE/.active"
+RIOT_APP="/Users/Shared/Riot Games/Riot Client.app"
+LOL_DIR="${RIOT_LOL_DIR:-/Applications/League of Legends.app/Contents/LoL}"
+PRODUCT="${RIOT_PRODUCT:-league_of_legends}"   # e.g. valorant
+
+mkdir -p "$STORE"; chmod 700 "$STORE"
+
+die()  { print -u2 "riot-switch: $*"; exit 1; }
+active() { [[ -f $ACTIVE ]] && cat "$ACTIVE" || true; }
+valid_name() { [[ $1 =~ '^[A-Za-z0-9._-]+$' ]] || die "invalid profile name: $1"; }
+
+riot_running() { pgrep -f 'RiotClientServices|LeagueClient|Riot Client.app|VALORANT' >/dev/null; }
+
+quit_riot() {
+  riot_running || return 0
+  print "Closing Riot Client / League…"
+  pkill -TERM -f 'LeagueClient|League of Legends.app' 2>/dev/null || true
+  pkill -TERM -f 'RiotClientServices|Riot Client.app' 2>/dev/null || true
+  for _ in {1..20}; do riot_running || break; sleep 0.5; done
+  if riot_running; then
+    pkill -KILL -f 'LeagueClient|League of Legends.app|RiotClientServices|Riot Client.app' 2>/dev/null || true
+    sleep 1
+  fi
+}
+
+launch_riot() {
+  print "Launching Riot Client ($PRODUCT)…"
+  open -a "$RIOT_APP" --args --launch-product="$PRODUCT" --launch-patchline=live
+}
+
+# Write the live session back into the active profile so its tokens stay current.
+sync_active() {
+  local cur; cur=$(active)
+  [[ -n $cur && -d $STORE/$cur && -f $SESSION ]] || return 0
+  # Signed out? Then keep the saved copy instead of overwriting it.
+  grep -q refresh_token "$SESSION" || return 0
+  cp -p "$SESSION" "$STORE/$cur/RiotGamesPrivateSettings.yaml"
+}
+
+cmd_save() {
+  local name=${1:-}; [[ -n $name ]] || die "usage: riot-switch save <name>"
+  valid_name "$name"
+  [[ -f $SESSION ]] || die "no session found — sign in with 'Stay signed in' ticked first"
+  grep -q refresh_token "$SESSION" || die "session has no saved login — tick 'Stay signed in' and sign in again"
+  quit_riot   # let the client flush the file before copying
+  mkdir -p "$STORE/$name"; chmod 700 "$STORE/$name"
+  cp -p "$SESSION" "$STORE/$name/RiotGamesPrivateSettings.yaml"
+  chmod 600 "$STORE/$name/RiotGamesPrivateSettings.yaml"
+  print -r -- "$name" > "$ACTIVE"
+  print "Saved current account as '$name'."
+}
+
+cmd_use() {
+  local name=$1; valid_name "$name"
+  [[ -f $STORE/$name/RiotGamesPrivateSettings.yaml ]] || die "no profile '$name' (see: riot-switch list)"
+  quit_riot
+  sync_active
+  mkdir -p "$DATA_DIR"
+  cp -p "$STORE/$name/RiotGamesPrivateSettings.yaml" "$SESSION"
+  print -r -- "$name" > "$ACTIVE"
+  print "Switched to '$name'."
+  launch_riot
+}
+
+cmd_new() {
+  quit_riot
+  sync_active
+  rm -f "$SESSION" "$ACTIVE"
+  print "Session cleared. Sign in to the other account (tick 'Stay signed in'),"
+  print "then run: riot-switch save <name>"
+  launch_riot
+}
+
+cmd_list() {
+  local cur; cur=$(active)
+  local found=0
+  for d in "$STORE"/*(N/); do
+    found=1
+    local n=${d:t}
+    [[ $n == $cur ]] && print "* $n" || print "  $n"
+  done
+  (( found )) || print "No profiles yet. Sign in, then: riot-switch save <name>"
+}
+
+cmd_delete() {
+  local name=${1:-}; [[ -n $name ]] || die "usage: riot-switch delete <name>"
+  valid_name "$name"; [[ -d $STORE/$name ]] || die "no profile '$name'"
+  rm -rf "$STORE/$name"
+  [[ $(active) == $name ]] && rm -f "$ACTIVE"
+  print "Deleted '$name'."
+}
+
+# Talks to the running League client's local (unofficial) API.
+settings_tool() {
+  python3 -I - "$STORE" "$LOL_DIR" "$@" <<'PY'
+import base64, json, os, ssl, sys, time, urllib.error, urllib.request
+
+store, lol, action = sys.argv[1:4]
+name = sys.argv[4] if len(sys.argv) > 4 else None
+KINDS = ("game-settings", "input-settings")
+PERSISTED = os.path.join(lol, "Config", "PersistedSettings.json")
+BACKUPS = os.path.join(store, ".settings-backups")
+
+def die(msg):
+    sys.exit("riot-switch: " + msg)
+
+try:
+    with open(os.path.join(lol, "lockfile")) as f:
+        _, _, port, password, proto = f.read().strip().split(":")
+except (OSError, ValueError):
+    die("League client is not running - open it and sign in first")
+AUTH = "Basic " + base64.b64encode(f"riot:{password}".encode()).decode()
+# The client uses a self-signed certificate; we only ever talk to 127.0.0.1.
+opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+
+def api(method, path, body=None):
+    req = urllib.request.Request(
+        f"{proto}://127.0.0.1:{port}{path}", method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": AUTH, "Content-Type": "application/json"})
+    try:
+        with opener.open(req, timeout=10) as r:
+            raw = r.read()
+    except (urllib.error.URLError, OSError) as e:
+        die(f"League client refused {method} {path}: {e}")
+    return json.loads(raw) if raw.strip() else None
+
+def require_idle():
+    phase = api("GET", "/lol-gameflow/v1/gameflow-phase")
+    if phase not in ("None", "Lobby"):
+        die(f"not now - client is in '{phase}'. Finish the match and return to the main screen")
+
+def same(a, b):
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(a - b) < 1e-3
+    return a == b
+
+def differences(want, have):
+    return [f"{sec}.{key}" for sec, vals in want.items() for key, v in vals.items()
+            if not same(v, have.get(sec, {}).get(key))]
+
+def snapshot():
+    with open(PERSISTED) as f:
+        persisted = json.load(f)
+    return {"account": account, "puuid": me["puuid"],
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "lcu": {k: api("GET", "/lol-game-settings/v1/" + k) for k in KINDS},
+            "persisted": persisted}
+
+def write(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=4)
+    os.replace(tmp, path)
+
+def apply(snap):
+    for k in KINDS:
+        api("PATCH", "/lol-game-settings/v1/" + k, snap["lcu"][k])
+    saved = api("POST", "/lol-game-settings/v1/save")
+    time.sleep(3)  # let the client finish writing its own config files
+    # Some settings (camera mode, chat, colours...) exist only in this file.
+    try:
+        write(PERSISTED, snap["persisted"])
+    except PermissionError:
+        die("macOS blocked writing League's config file (App Management permission)")
+    left = [d for k in KINDS for d in
+            differences(snap["lcu"][k], api("GET", "/lol-game-settings/v1/" + k))]
+    if left:
+        die(f"{len(left)} settings did not stick: " + ", ".join(left[:8]))
+    if saved is False:
+        die("client accepted the settings but reported that saving them failed")
+
+me = api("GET", "/lol-summoner/v1/current-summoner")
+account = f"{me['gameName']}#{me['tagLine']}"
+require_idle()
+if api("GET", "/lol-game-settings/v1/ready") is not True:
+    die("client has not loaded the settings yet - try again in a few seconds")
+backup = os.path.join(BACKUPS, me["puuid"] + ".json")
+
+if action == "save":
+    write(os.path.join(store, name, "settings.json"), snapshot())
+    print(f"Saved in-game settings of {account} under '{name}'.")
+elif action == "apply":
+    with open(os.path.join(store, name, "settings.json")) as f:
+        snap = json.load(f)
+    if snap["puuid"] == me["puuid"]:
+        die(f"you are signed in to {account}, the account these settings came from - switch first")
+    os.makedirs(BACKUPS, mode=0o700, exist_ok=True)
+    # Keep the first backup: it is the account's original state.
+    if not os.path.exists(backup):
+        write(backup, snapshot())
+        print(f"Backed up current settings of {account}.")
+    apply(snap)
+    print(f"Copied settings: {snap['account']} -> {account}")
+    print("Undo with: riot-switch settings-restore")
+elif action == "restore":
+    if not os.path.exists(backup):
+        die(f"no settings backup for {account}")
+    with open(backup) as f:
+        apply(json.load(f))
+    os.remove(backup)
+    print(f"Restored the original settings of {account}.")
+PY
+}
+
+cmd_settings_save() {
+  local name=${1:-}; [[ -n $name ]] || die "usage: riot-switch settings-save <name>"
+  valid_name "$name"; [[ -d $STORE/$name ]] || die "no profile '$name' (see: riot-switch list)"
+  [[ $(active) == $name ]] || die "active profile is '$(active)' - run 'riot-switch $name' first"
+  settings_tool save "$name"
+}
+
+cmd_settings_apply() {
+  local name=${1:-}; [[ -n $name ]] || die "usage: riot-switch settings-apply <name>"
+  valid_name "$name"
+  [[ -f $STORE/$name/settings.json ]] || die "no stored settings for '$name' - switch to it and run 'riot-switch settings-save $name'"
+  settings_tool apply "$name"
+}
+
+menu() {
+  local profiles=("$STORE"/*(N/:t))
+  (( ${#profiles} )) || { cmd_list; exit 0; }
+  print "Active: ${$(active):-none}"
+  PS3="Switch to: "
+  select p in "${profiles[@]}" "new account" "quit"; do
+    case $p in
+      "new account") cmd_new; break ;;
+      quit|"") break ;;
+      *) cmd_use "$p"; break ;;
+    esac
+  done
+}
+
+case ${1:-} in
+  "")            menu ;;
+  save)          cmd_save "${2:-}" ;;
+  new)           cmd_new ;;
+  list|ls)       cmd_list ;;
+  delete|rm)     cmd_delete "${2:-}" ;;
+  settings-save)    cmd_settings_save "${2:-}" ;;
+  settings-apply)   cmd_settings_apply "${2:-}" ;;
+  settings-restore) settings_tool restore ;;
+  -h|--help|help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)             cmd_use "$1" ;;
+esac
