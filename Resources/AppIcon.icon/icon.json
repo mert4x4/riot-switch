@@ -20,11 +20,11 @@
   ],
   "groups": [
     {
-      "name": "Gold L",
+      "name": "Stem",
       "layers": [
         {
-          "name": "front",
-          "image-name": "front.svg",
+          "name": "stem",
+          "image-name": "stem.svg",
           "glass": true,
           "fill-specializations": [
             {
@@ -58,11 +58,11 @@
       }
     },
     {
-      "name": "Blue L",
+      "name": "Foot",
       "layers": [
         {
-          "name": "back",
-          "image-name": "back.svg",
+          "name": "foot",
+          "image-name": "foot.svg",
           "glass": true,
           "fill-specializations": [
             {
