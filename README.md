@@ -1,7 +1,25 @@
-# Riot Switch
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/icon-dark.png">
+    <img src="docs/icon-light.png" width="128" alt="Riot Switch icon">
+  </picture>
+</p>
+
+<h1 align="center">Riot Switch</h1>
 
 A small macOS app for switching between Riot accounts and copying League of Legends in-game
 settings from one account to another. Built with SwiftUI and Liquid Glass.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/accounts-dark.png">
+    <img src="docs/accounts-light.png" width="400" alt="Account list with two saved accounts">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/copy-settings-dark.png">
+    <img src="docs/copy-settings-light.png" width="400" alt="Copying settings from one account to another">
+  </picture>
+</p>
 
 ## Features
 
